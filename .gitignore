@@ -1,0 +1,9 @@
+*.apk
+node_modules/
+dist/
+.expo/
+__pycache__/
+*.pyc
+build/
+.dart_tool/
+.env
