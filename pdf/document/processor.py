@@ -42,6 +42,7 @@ class DocumentProcessor:
         self.min_chunk_size = min_chunk_size
         self.max_single_chunk_size = max_single_chunk_size
         self.is_summary_task = False  # Flag for summary tasks
+        self.last_page_count: Optional[int] = None
     
     def set_summary_mode(self, enabled: bool = True):
         """
@@ -82,22 +83,27 @@ class DocumentProcessor:
         
         # Extract text from document
         logger.info(f"Processing document: {file_path}")
-        doc_id = document_id or str(uuid.uuid4())
+        source_document_id = document_id or str(uuid.uuid4())
         
         canonical_doc = None
         if use_docling or (metadata and metadata.get('force_docling')):
             try:
                 parser = DoclingParser()
-                canonical_doc = parser.parse(file_path, doc_id)
+                canonical_doc = parser.parse(file_path, source_document_id)
                 text = canonical_doc.text
             except Exception as e:
                 logger.error(f"Docling parser failed: {e}")
                 text = self._extract_text(file_path)
         else:
             parser = ExistingTextParser()
-            canonical_doc = parser.parse(file_path, doc_id)
+            canonical_doc = parser.parse(file_path, source_document_id)
             text = canonical_doc.text
         
+        # Expose page count (when the parser provides per-page text) without
+        # changing this method's return signature, so callers that only need
+        # metadata (e.g. the Celery worker) can read `processor.last_page_count`.
+        self.last_page_count = len(canonical_doc.pages) if canonical_doc and canonical_doc.pages else None
+
         if not text:
             logger.warning(f"No text could be extracted from {file_path}")
             return [], []
@@ -198,14 +204,15 @@ class DocumentProcessor:
         chunk_metadata = []
         for i, chunk in enumerate(chunks):
             # Create unique ID for document chunk
-            doc_id = str(uuid.uuid4())
+            chunk_id = str(uuid.uuid4())
             
             # Create metadata with document info and chunk position
             metadata_item = {
                 **base_metadata,
                 "chunk_id": i,
                 "total_chunks": len(chunks),
-                "document_id": doc_id,
+                "document_id": source_document_id,
+                "chunk_id": i,
                 "chunk_position": f"{i+1}/{len(chunks)}",
                 "chunk_size_chars": len(chunk),
                 "chunk_size_words": len(chunk.split())

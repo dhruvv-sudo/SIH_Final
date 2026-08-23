@@ -22,9 +22,10 @@ class PostgresVectorDatabase(VectorDatabase):
         # Build local BM25 index from DB
         db = SessionLocal()
         try:
-            chunks = db.query(DocumentChunkDB).all()
+            self._last_chunk_count = db.query(DocumentChunkDB).count()
+            chunks = [chunk for chunk in db.query(DocumentChunkDB).all() if chunk.text]
             self._bm25_docs = chunks
-            self._bm25_corpus = [c.text.split() for c in chunks if c.text]
+            self._bm25_corpus = [chunk.text.split() for chunk in chunks]
             if self._bm25_corpus:
                 self._bm25 = BM25Okapi(self._bm25_corpus)
             else:
@@ -73,45 +74,60 @@ class PostgresVectorDatabase(VectorDatabase):
             if IS_POSTGRES and HAS_PGVECTOR:
                 # Use native pgvector
                 embedding_list = query_embedding.tolist()
-                # Vector distance (L2 or Cosine), typically L2: DocumentChunkDB.embedding.l2_distance
-                # Using cosine distance
                 stmt = select(DocumentChunkDB).order_by(
                     DocumentChunkDB.embedding.cosine_distance(embedding_list)
-                ).limit(top_k)
-                
+                ).limit(top_k * 4)
+
                 results = db.execute(stmt).scalars().all()
                 docs = []
                 for r in results:
-                    docs.append((self._to_document(r), 1.0)) # Note: score calculation can be refined
-                return docs
+                    doc = self._to_document(r)
+                    if filter_func is not None and not filter_func(doc):
+                        continue
+                    docs.append((doc, 1.0))
+                return docs[:top_k]
             else:
-                # Fallback to local cosine if SQLite
                 chunks = db.query(DocumentChunkDB).all()
                 results = []
                 for c in chunks:
-                    if c.embedding:
-                        doc_emb = np.array(c.embedding)
-                        similarity = np.dot(query_embedding, doc_emb) / (np.linalg.norm(query_embedding) * np.linalg.norm(doc_emb) + 1e-9)
-                        results.append((self._to_document(c), float(similarity)))
-                
+                    if not c.embedding:
+                        continue
+                    doc = self._to_document(c)
+                    if filter_func is not None and not filter_func(doc):
+                        continue
+                    doc_emb = np.array(c.embedding)
+                    similarity = np.dot(query_embedding, doc_emb) / (np.linalg.norm(query_embedding) * np.linalg.norm(doc_emb) + 1e-9)
+                    results.append((doc, float(similarity)))
+
                 results.sort(key=lambda x: x[1], reverse=True)
                 return results[:top_k]
         finally:
             db.close()
             
-    def keyword_search(self, query: str, top_k: int = 5) -> List[Tuple[Document, float]]:
-        if not self._bm25 or not self._bm25_docs:
+    def keyword_search(self, query: str, top_k: int = 5, filter_func: Optional[Callable[[Document], bool]] = None) -> List[Tuple[Document, float]]:
+        db = SessionLocal()
+        try:
+            current_count = db.query(DocumentChunkDB).count()
+            if getattr(self, '_last_chunk_count', -1) != current_count:
+                self._refresh_bm25()
+        finally:
+            db.close()
+            
+        if not getattr(self, '_bm25', None) or not getattr(self, '_bm25_docs', None):
             return []
             
         tokenized_query = query.split()
         scores = self._bm25.get_scores(tokenized_query)
         
-        top_n = np.argsort(scores)[::-1][:top_k]
+        top_n = np.argsort(scores)[::-1][:top_k * 4]
         results = []
         for idx in top_n:
             if scores[idx] > 0:
-                results.append((self._to_document(self._bm25_docs[idx]), float(scores[idx])))
-        return results
+                document = self._to_document(self._bm25_docs[idx])
+                if filter_func is not None and not filter_func(document):
+                    continue
+                results.append((document, float(scores[idx])))
+        return results[:top_k]
 
     def _to_document(self, chunk: DocumentChunkDB) -> Document:
         return Document(

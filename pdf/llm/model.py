@@ -4,6 +4,7 @@ Language model integration for generating responses.
 
 import os
 import logging
+import re
 from typing import Optional, Dict, Any, List
 import json
 
@@ -116,69 +117,58 @@ class LocalLLM(BaseLLM):
         Returns:
             Generated response summarizing the context
         """
-        # Check for context and question in the prompt
-        if "Context:" not in prompt or "Question:" not in prompt:
-            logger.warning("Prompt missing required Context or Question sections")
+        if "Context:" not in prompt:
+            logger.warning("Prompt missing required Context section")
             return "I don't have enough information to answer this question."
-        
+
         try:
-            # Extract context and question from prompt
-            context_part = prompt.split("Context:")[1].split("Question:")[0].strip()
-            question_part = prompt.split("Question:")[1].strip().split("\n")[0].strip()
-            
-            # Log what we extracted
+            context_part = prompt.split("Context:", 1)[1]
+            if "Question:" in context_part:
+                context_part, question_part = context_part.split("Question:", 1)
+            else:
+                question_part = ""
+            question_part = question_part.split("\nAnswer:", 1)[0].strip()
+            context_part = context_part.strip()
+
+            if not question_part:
+                question_part = prompt.split("Question:", 1)[1].split("\n", 1)[0].strip() if "Question:" in prompt else ""
+
             logger.info(f"Extracted context of length {len(context_part)} chars and question: {question_part}")
-            
-            # Check if context is empty or too short
+
             if not context_part or len(context_part) < 20:
                 logger.warning("No context found in prompt or context too short")
                 return "I don't have enough information to answer this question."
-            
-            # Count document chunks in context
-            num_chunks = context_part.count("Document ")
-            logger.info(f"Found {num_chunks} document chunks in context")
-            
-            # Extract content from document chunks
+
             chunks = []
-            if num_chunks > 0:
-                # Try to split by document markers
-                doc_parts = context_part.split("Document ")
-                # Skip the first empty part
-                for part in doc_parts[1:]:
-                    # Extract the document content
-                    if "[Source:" in part:
-                        # Extract text after the source indicator
-                        content = part.split("[Source:")[1].split("]", 1)[1].strip()
-                        chunks.append(content)
-                    else:
-                        # If no source indicator, just take the whole part
-                        chunks.append(part.strip())
-            else:
-                # If no document markers, use the whole context
-                chunks = [context_part]
-            
-            # Log extracted chunks
+            for block in re.split(r"(?=\[Citation\s*\d+\])|(?=Document\s+\d+:)", context_part):
+                part = block.strip()
+                if not part:
+                    continue
+                if part.startswith("[Citation"):
+                    part = re.sub(r"^\[Citation\s*\d+\]\s*", "", part)
+                if "[Source:" in part:
+                    part = part.split("[Source:", 1)[1]
+                    if "]" in part:
+                        part = part.split("]", 1)[1]
+                part = part.strip()
+                if part:
+                    chunks.append(part)
+
+            if not chunks:
+                chunks = [context_part.strip()]
+
             logger.info(f"Extracted {len(chunks)} chunks from context")
-            for i, chunk in enumerate(chunks[:2]):  # Log just first 2 chunks
-                logger.info(f"Chunk {i+1} preview: {chunk[:100]}...")
-            
-            # If no usable chunks, return default response
             if not chunks or all(len(chunk.strip()) < 20 for chunk in chunks):
                 logger.warning("No usable chunks found in context")
                 return "I don't have enough information to answer this question."
-            
-            # For summarization questions
+
             if any(term in question_part.lower() for term in ['summarize', 'summary', 'overview', 'main points']):
                 return self._generate_summary(chunks)
-            
-            # For comparison questions
             elif any(term in question_part.lower() for term in ['compare', 'contrast', 'difference between', 'similarities']):
                 return self._generate_comparison(chunks, question_part)
-            
-            # For general questions
             else:
                 return self._generate_answer(chunks, question_part)
-                
+
         except Exception as e:
             logger.error(f"Error generating response in LocalLLM: {e}", exc_info=True)
             return "I encountered an error while processing your question."
@@ -223,29 +213,90 @@ class LocalLLM(BaseLLM):
         best_score = 0
         
         # Create list of important words from the question
-        question_words = [w.lower() for w in question.split() if len(w) > 3]
-        
+        question_words = []
+        for token in question.split():
+            cleaned = re.sub(r"[^a-z0-9]", "", token.lower())
+            if len(cleaned) > 2:
+                question_words.append(cleaned)
+
         for chunk in chunks:
-            chunk_lower = chunk.lower()
+            chunk_lower = re.sub(r"[^a-z0-9\s]", " ", chunk.lower())
             # Count how many question words appear in this chunk
-            score = sum(1 for word in question_words if word in chunk_lower)
+            score = sum(1 for word in question_words if word and word in chunk_lower)
             if score > best_score:
                 best_score = score
                 best_chunk = chunk
         
         if best_chunk and best_score > 0:
-            # Use the best matching chunk for the answer
-            sentences = best_chunk.split('.')
-            # Get the first few sentences
-            relevant_text = '. '.join(sentences[:min(4, len(sentences))]) + '.'
-            
-            return f"Based on the documents, {relevant_text}"
+            sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', best_chunk) if s.strip()]
+            if sentences:
+                relevant_text = ' '.join(sentences[:min(2, len(sentences))])
+                if question_words:
+                    for sentence in sentences:
+                        lower_sentence = sentence.lower()
+                        if any(word in lower_sentence for word in question_words):
+                            relevant_text = sentence
+                            break
+                return relevant_text if relevant_text.endswith(('.', '!', '?')) else relevant_text + '.'
+
+            return f"Based on the documents, {best_chunk[:200].strip()}"
         else:
             return "I don't have enough information to answer that specific question."
     
     def generate_huggingface_response(self, prompt: str, max_tokens: int = 512) -> str:
         """Alias for generate_response for compatibility."""
         return self.generate_response(prompt, max_tokens)
+
+
+class GeminiLLM(BaseLLM):
+    """Gemini language model integration using google-genai."""
+    
+    def __init__(self, api_key: Optional[str] = None, model_name: str = "gemini-2.5-flash"):
+        """
+        Initialize the Gemini LLM.
+        
+        Args:
+            api_key: Gemini API key. Defaults to GEMINI_API_KEY env var.
+            model_name: Name of the Gemini model to use.
+        """
+        import google.genai
+        self.api_key = api_key or os.getenv("GEMINI_API_KEY")
+        if not self.api_key:
+            logger.warning("GEMINI_API_KEY not found in environment.")
+        self.model_name = model_name
+        
+        # Disable type-checking errors for missing fields in google.genai for simplicity
+        try:
+            self.client = google.genai.Client(api_key=self.api_key)
+        except Exception:
+            self.client = None
+            
+        self.available = bool(self.api_key and self.client)
+        
+    def generate_response(self, prompt: str, max_tokens: int = 512) -> str:
+        """
+        Generate a response using Gemini.
+        
+        Args:
+            prompt: Input prompt containing context and query
+            max_tokens: Maximum response length
+            
+        Returns:
+            Generated response
+        """
+        if not self.available:
+            return "Gemini API key not configured. I don't have enough information to answer."
+            
+        try:
+            response = self.client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config={"max_output_tokens": max_tokens}
+            )
+            return response.text
+        except Exception as e:
+            logger.error(f"Gemini LLM error: {e}", exc_info=True)
+            return "I'm sorry, I encountered an error while trying to answer your question."
 
 
 class ChainOfThoughtLLM(BaseLLM):
@@ -504,6 +555,8 @@ def create_llm(
     # Create model based on type
     if model_type.lower() == "openai":
         return OpenAIModel(model_name=model_name, api_key=api_key, **kwargs)
+    elif model_type.lower() == "gemini":
+        return GeminiLLM(model_name=model_name or "gemini-2.5-flash", api_key=api_key)
     elif model_type.lower() == "serverless":
         return HuggingFaceInferenceAPI(model_name=model_name, api_key=api_key)
     elif model_type.lower() in ["huggingface", "hf"]:

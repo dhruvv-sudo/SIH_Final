@@ -82,6 +82,12 @@ class Neo4jKnowledgeGraphStore:
             self._driver.close()
             self._driver = None
             logger.info("Closed Neo4j connection")
+
+    @staticmethod
+    def _tenant_filter(tenant_id: Optional[str]) -> str:
+        if not tenant_id and os.getenv("ENVIRONMENT", "dev").lower() == "production":
+            raise ValueError("tenant_id is required for production graph access")
+        return " AND ($tenant_id IS NULL OR e.tenant_id = $tenant_id)"
     
     def save_knowledge_graph(self, kg: KnowledgeGraph, batch_size: int = 1000) -> bool:
         """
@@ -124,13 +130,14 @@ class Neo4jKnowledgeGraphStore:
             logger.error(f"Error saving knowledge graph to Neo4j: {e}")
             return False
     
-    def load_knowledge_graph(self) -> Optional[KnowledgeGraph]:
+    def load_knowledge_graph(self, tenant_id: Optional[str] = None) -> Optional[KnowledgeGraph]:
         """
         Load a knowledge graph from Neo4j.
         
         Returns:
             Loaded knowledge graph or None if loading failed
         """
+        self._tenant_filter(tenant_id)
         if not self._driver:
             if not self.connect():
                 return None
@@ -139,10 +146,10 @@ class Neo4jKnowledgeGraphStore:
             kg = KnowledgeGraph()
             
             # Load entities
-            entity_count = self._load_entities(kg)
+            entity_count = self._load_entities(kg, tenant_id)
             
             # Load relations
-            relation_count = self._load_relations(kg)
+            relation_count = self._load_relations(kg, tenant_id)
             
             logger.info(f"Loaded knowledge graph from Neo4j: {entity_count} entities, {relation_count} relations")
             return kg
@@ -170,7 +177,7 @@ class Neo4jKnowledgeGraphStore:
             logger.error(f"Error clearing Neo4j database: {e}")
             return False
     
-    def get_entity_by_id(self, entity_id: str) -> Optional[Entity]:
+    def get_entity_by_id(self, entity_id: str, tenant_id: Optional[str] = None) -> Optional[Entity]:
         """
         Get an entity from Neo4j by ID.
         
@@ -180,6 +187,7 @@ class Neo4jKnowledgeGraphStore:
         Returns:
             Entity if found, None otherwise
         """
+        self._tenant_filter(tenant_id)
         if not self._driver:
             if not self.connect():
                 return None
@@ -189,9 +197,11 @@ class Neo4jKnowledgeGraphStore:
                 result = session.run(
                     """
                     MATCH (e:Entity {id: $id})
+                    WHERE e.tenant_id = $tenant_id
                     RETURN e
                     """,
-                    id=entity_id
+                    id=entity_id,
+                    tenant_id=tenant_id,
                 )
                 
                 record = result.single()
@@ -213,7 +223,7 @@ class Neo4jKnowledgeGraphStore:
             logger.error(f"Error getting entity from Neo4j: {e}")
             return None
     
-    def search_entities(self, query: str, entity_type: Optional[str] = None, limit: int = 10) -> List[Entity]:
+    def search_entities(self, query: str, entity_type: Optional[str] = None, limit: int = 10, tenant_id: Optional[str] = None) -> List[Entity]:
         """
         Search for entities in Neo4j.
         
@@ -225,6 +235,7 @@ class Neo4jKnowledgeGraphStore:
         Returns:
             List of matching entities
         """
+        self._tenant_filter(tenant_id)
         if not self._driver:
             if not self.connect():
                 return []
@@ -235,6 +246,7 @@ class Neo4jKnowledgeGraphStore:
                 cypher_query = """
                     MATCH (e:Entity)
                     WHERE toLower(e.name) CONTAINS toLower($query)
+                    AND e.tenant_id = $tenant_id
                     """
                 
                 if entity_type:
@@ -248,7 +260,8 @@ class Neo4jKnowledgeGraphStore:
                 
                 params = {
                     "query": query,
-                    "limit": limit
+                    "limit": min(limit, 100),
+                    "tenant_id": tenant_id,
                 }
                 
                 if entity_type:
@@ -275,7 +288,7 @@ class Neo4jKnowledgeGraphStore:
             logger.error(f"Error searching entities in Neo4j: {e}")
             return []
     
-    def get_neighbors(self, entity_id: str, relationship_type: Optional[str] = None) -> List[Tuple[Entity, Relation]]:
+    def get_neighbors(self, entity_id: str, relationship_type: Optional[str] = None, tenant_id: Optional[str] = None) -> List[Tuple[Entity, Relation]]:
         """
         Get neighboring entities and relationships of an entity from Neo4j.
         
@@ -286,6 +299,7 @@ class Neo4jKnowledgeGraphStore:
         Returns:
             List of (entity, relation) tuples
         """
+        self._tenant_filter(tenant_id)
         if not self._driver:
             if not self.connect():
                 return []
@@ -295,17 +309,19 @@ class Neo4jKnowledgeGraphStore:
                 # Build query based on parameters
                 cypher_query = """
                     MATCH (e:Entity {id: $entity_id})-[r]->(n:Entity)
+                    WHERE e.tenant_id = $tenant_id AND n.tenant_id = $tenant_id AND r.tenant_id = $tenant_id
                     """
                 
                 if relationship_type:
-                    cypher_query += " WHERE type(r) = $relationship_type"
+                    cypher_query += " AND type(r) = $relationship_type"
                 
                 cypher_query += """
                     RETURN n, r
                     """
                 
                 params = {
-                    "entity_id": entity_id
+                    "entity_id": entity_id,
+                    "tenant_id": tenant_id,
                 }
                 
                 if relationship_type:
@@ -343,7 +359,7 @@ class Neo4jKnowledgeGraphStore:
             logger.error(f"Error getting neighbors from Neo4j: {e}")
             return []
     
-    def find_paths(self, source_id: str, target_id: str, max_hops: int = 3) -> List[List[Dict[str, Any]]]:
+    def find_paths(self, source_id: str, target_id: str, max_hops: int = 3, tenant_id: Optional[str] = None) -> List[List[Dict[str, Any]]]:
         """
         Find paths between two entities in Neo4j.
         
@@ -355,6 +371,7 @@ class Neo4jKnowledgeGraphStore:
         Returns:
             List of paths, where each path is a list of dictionaries with entity and relation information
         """
+        self._tenant_filter(tenant_id)
         if not self._driver:
             if not self.connect():
                 return []
@@ -363,8 +380,9 @@ class Neo4jKnowledgeGraphStore:
             with self._driver.session(database=self.database) as session:
                 # Use the shortestPath algorithm
                 cypher_query = f"""
-                    MATCH (source:Entity {{id: $source_id}}), (target:Entity {{id: $target_id}}),
-                          p = allShortestPaths((source)-[*1..{max_hops}]->(target))
+                      MATCH (source:Entity {{id: $source_id}}), (target:Entity {{id: $target_id}}),
+                          p = allShortestPaths((source)-[*1..{min(max_hops, 5)}]->(target))
+                      WHERE source.tenant_id = $tenant_id AND target.tenant_id = $tenant_id
                     RETURN p
                     LIMIT 10
                     """
@@ -372,7 +390,8 @@ class Neo4jKnowledgeGraphStore:
                 result = session.run(
                     cypher_query,
                     source_id=source_id,
-                    target_id=target_id
+                    target_id=target_id,
+                    tenant_id=tenant_id,
                 )
                 
                 paths = []
@@ -470,18 +489,21 @@ class Neo4jKnowledgeGraphStore:
                 ON CREATE SET
                     e.name = entity.name,
                     e.type = entity.type,
-                    e.metadata = entity.metadata
+                    e.metadata = entity.metadata,
+                    e.tenant_id = entity.tenant_id
                 ON MATCH SET
                     e.name = entity.name,
                     e.type = entity.type,
-                    e.metadata = entity.metadata
+                    e.metadata = entity.metadata,
+                    e.tenant_id = entity.metadata.get("tenant_id")
                 RETURN count(e) AS count
                 """,
                 entities=[{
                     "id": entity.id,
                     "name": entity.name,
                     "type": entity.type,
-                    "metadata": self._serialize_json_property(entity.metadata)
+                    "metadata": self._serialize_json_property(entity.metadata),
+                    "tenant_id": entity.metadata.get("tenant_id"),
                 } for entity in entities]
             )
             
@@ -512,7 +534,7 @@ class Neo4jKnowledgeGraphStore:
                     source, 
                     rel.type, 
                     {id: rel.id}, 
-                    {weight: rel.weight, metadata: rel.metadata}, 
+                    {weight: rel.weight, metadata: rel.metadata, tenant_id: rel.tenant_id},
                     target
                 ) YIELD rel as created
                 RETURN count(created) AS count
@@ -523,7 +545,8 @@ class Neo4jKnowledgeGraphStore:
                     "target": relation.target,
                     "type": relation.type,
                     "weight": relation.weight,
-                    "metadata": self._serialize_json_property(relation.metadata)
+                    "metadata": self._serialize_json_property(relation.metadata),
+                    "tenant_id": relation.metadata.get("tenant_id"),
                 } for relation in relations]
             )
             
@@ -553,12 +576,13 @@ class Neo4jKnowledgeGraphStore:
                 try:
                     # We need to handle each relationship type individually in Cypher
                     cypher_query = f"""
-                    MATCH (source:Entity {{id: $source_id}})
-                    MATCH (target:Entity {{id: $target_id}})
+                    MATCH (source:Entity {{id: $source_id, tenant_id: $tenant_id}})
+                    MATCH (target:Entity {{id: $target_id, tenant_id: $tenant_id}})
                     MERGE (source)-[r:`{relation.type}`]->(target)
                     SET r.id = $rel_id,
                         r.weight = $weight,
-                        r.metadata = $metadata
+                        r.metadata = $metadata,
+                        r.tenant_id = $tenant_id
                     RETURN r
                     """
                     
@@ -566,6 +590,7 @@ class Neo4jKnowledgeGraphStore:
                         cypher_query,
                         source_id=relation.source,
                         target_id=relation.target,
+                        tenant_id=relation.metadata.get("tenant_id"),
                         rel_id=relation.id,
                         weight=relation.weight,
                         metadata=self._serialize_json_property(relation.metadata)
@@ -578,7 +603,7 @@ class Neo4jKnowledgeGraphStore:
                     
         return count
     
-    def _load_entities(self, kg: KnowledgeGraph) -> int:
+    def _load_entities(self, kg: KnowledgeGraph, tenant_id: Optional[str] = None) -> int:
         """
         Load entities from Neo4j into a knowledge graph.
         
@@ -592,8 +617,10 @@ class Neo4jKnowledgeGraphStore:
             result = session.run(
                 """
                 MATCH (e:Entity)
+                WHERE e.tenant_id = $tenant_id
                 RETURN e
-                """
+                """,
+                tenant_id=tenant_id,
             )
             
             count = 0
@@ -621,7 +648,7 @@ class Neo4jKnowledgeGraphStore:
             
             return count
     
-    def _load_relations(self, kg: KnowledgeGraph) -> int:
+    def _load_relations(self, kg: KnowledgeGraph, tenant_id: Optional[str] = None) -> int:
         """
         Load relations from Neo4j into a knowledge graph.
         
@@ -635,9 +662,13 @@ class Neo4jKnowledgeGraphStore:
             result = session.run(
                 """
                 MATCH (source:Entity)-[r]->(target:Entity)
+                                WHERE source.tenant_id = $tenant_id
+                                    AND target.tenant_id = $tenant_id
+                                    AND r.tenant_id = $tenant_id
                 RETURN source.id AS source_id, target.id AS target_id, type(r) AS relation_type,
                        r.id AS relation_id, r.weight AS weight, r.metadata AS metadata
-                """
+                """,
+                tenant_id=tenant_id,
             )
             
             count = 0

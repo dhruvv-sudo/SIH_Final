@@ -28,7 +28,8 @@ class MockEmbedder:
         self.embed_calls = []
     
     def embed(self, texts):
-        """Mock embedding function that returns random vectors."""
+        """Create deterministic bag-of-token embeddings for semantic tests."""
+        import hashlib
         import numpy as np
         
         if isinstance(texts, str):
@@ -37,8 +38,12 @@ class MockEmbedder:
         # Log the call
         self.embed_calls.append(texts)
         
-        # Generate mock embeddings with correct dimensions
-        return np.random.rand(len(texts), self.dimension)
+        embeddings = np.zeros((len(texts), self.dimension), dtype=float)
+        for row_index, text in enumerate(texts):
+            for token in text.lower().split():
+                token_index = int(hashlib.sha256(token.encode()).hexdigest(), 16) % self.dimension
+                embeddings[row_index, token_index] += 1.0
+        return embeddings
 
 
 class MockVectorDB:
@@ -55,24 +60,28 @@ class MockVectorDB:
         return doc_ids
     
     def search(self, query_embedding, top_k=5, filter_func=None):
-        """Mock search that returns documents with mock scores."""
+        """Mock search that ranks documents by embedding similarity."""
         import numpy as np
-        from storage.vector_db import Document
         
         self.search_calls.append((query_embedding, top_k))
         
-        # Create mock results
+        query_vector = np.asarray(query_embedding).reshape(-1)
+        query_norm = np.linalg.norm(query_vector)
         results = []
-        for i, (doc_id, doc_obj) in enumerate(self.documents[:min(top_k, len(self.documents))]):
+        for doc_id, doc_obj in self.documents:
             # Apply filter if provided
             if filter_func and not filter_func(doc_obj):
                 continue
-                
-            # Add with a fake similarity score
-            score = 1.0 - (i * 0.1)  # Decreasing scores
+
+            document_vector = np.asarray(doc_obj.embedding).reshape(-1)
+            document_norm = np.linalg.norm(document_vector)
+            score = 0.0
+            if query_norm and document_norm:
+                score = float(np.dot(query_vector, document_vector) / (query_norm * document_norm))
             results.append((doc_obj, score))
-            
-        return results
+
+        results.sort(key=lambda result: result[1], reverse=True)
+        return results[:top_k]
     
     def count_documents(self):
         """Return the count of documents."""
@@ -465,6 +474,7 @@ class TestConversationWithMocking(unittest.TestCase):
             1. Requires good retrieval system
             2. Dependent on document quality
             """)
+        self.temp_file.close()
         
         # Create a document processor
         self.doc_processor = DocumentProcessor()

@@ -104,7 +104,10 @@ class EnhancedEntityExtractor:
         
         # Add patterns to the NLP pipeline
         if "entity_ruler" not in self.nlp.pipe_names:
-            ruler = self.nlp.add_pipe("entity_ruler", before="ner")
+            if "ner" in self.nlp.pipe_names:
+                ruler = self.nlp.add_pipe("entity_ruler", before="ner")
+            else:
+                ruler = self.nlp.add_pipe("entity_ruler")
             ruler.add_patterns(patterns)
         else:
             ruler = self.nlp.get_pipe("entity_ruler")
@@ -140,8 +143,8 @@ class EnhancedEntityExtractor:
                 if confidence >= self.min_entity_confidence:
                     entities.append((ent.text, entity_type, confidence))
         
-        # Extract noun phrases as concept entities
-        if self.use_noun_phrases:
+        # Extract noun phrases only when the pipeline can provide a parse.
+        if self.use_noun_phrases and "parser" in self.nlp.pipe_names:
             for chunk in doc.noun_chunks:
                 # Clean the noun phrase
                 name = chunk.text.strip()

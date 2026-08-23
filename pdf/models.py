@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 from enum import Enum
@@ -29,12 +29,17 @@ class User(BaseModel):
     created_at: datetime
 
 class DocumentRecord(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: str
     user_id: Optional[str] = None
+    tenant_id: Optional[str] = None
     filename: str
     mime_type: Optional[str] = None
     file_size: Optional[int] = None
     storage_key: Optional[str] = None
+    content_sha256: Optional[str] = None
+    scan_status: Optional[str] = None
     status: DocumentStatus
     page_count: Optional[int] = None
     title: Optional[str] = None

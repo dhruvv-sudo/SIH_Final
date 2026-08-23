@@ -51,7 +51,8 @@ class RAGEngine:
                 self.prompt_template = """
                 Answer the following question based ONLY on the provided context.
                 If you cannot answer the question based on the context, say "I don't have enough information to answer this question."
-
+                You must cite your sources in the text using the format [Citation X] where X is the Document number.
+                
                 Context:
                 {context}
 
@@ -147,24 +148,49 @@ class RAGEngine:
         filter_func = None
         if filter_dict:
             def filter_func(doc):
-                for key, value in filter_dict.items():
+                for key, expected in filter_dict.items():
                     # Handle nested keys (e.g., "metadata.source")
+                    current = doc.metadata
                     if "." in key:
                         parts = key.split(".")
-                        current = doc.metadata
                         for part in parts[:-1]:
-                            if part not in current:
+                            if not isinstance(current, dict) or part not in current:
                                 return False
                             current = current[part]
-                        if parts[-1] not in current or current[parts[-1]] != value:
+                        if not isinstance(current, dict) or parts[-1] not in current:
                             return False
-                    elif key not in doc.metadata or doc.metadata[key] != value:
+                        actual = current[parts[-1]]
+                    else:
+                        actual = doc.metadata.get(key)
+
+                    if expected is None:
+                        if actual is not None:
+                            return False
+                        continue
+
+                    if isinstance(expected, (list, tuple, set)):
+                        expected_values = list(expected)
+                        if not expected_values:
+                            return False
+                        if isinstance(actual, (list, tuple, set)):
+                            if not set(actual).intersection(expected_values):
+                                return False
+                        elif actual not in expected_values:
+                            return False
+                        continue
+
+                    if isinstance(actual, (list, tuple, set)):
+                        if expected not in actual:
+                            return False
+                    elif actual != expected:
                         return False
                 return True
         
         try:
             # Generate query embedding
             query_embedding = self.embedder.embed(query)
+            if hasattr(query_embedding, "tolist") and len(query_embedding.shape) > 1:
+                query_embedding = query_embedding[0]
             
             # Log embedding info
             logger.info(f"Query embedding created with shape: {query_embedding.shape}")
@@ -205,6 +231,10 @@ class RAGEngine:
         filter_func: Optional[Any] = None
     ) -> List[Tuple[Any, float]]:
         """Score documents by keyword overlap with the query."""
+        keyword_search = getattr(self.vector_db, "keyword_search", None)
+        if callable(keyword_search):
+            return keyword_search(query, top_k, filter_func)
+
         if not hasattr(self.vector_db, "documents") or not self.vector_db.documents:
             return []
 
@@ -235,29 +265,28 @@ class RAGEngine:
         top_k: int,
         filter_func: Optional[Any] = None
     ) -> List[Tuple[Any, float]]:
-        """Combine semantic and keyword search scores."""
-        try:
-            from config import SEMANTIC_SEARCH_WEIGHT, KEYWORD_SEARCH_WEIGHT
-        except ImportError:
-            SEMANTIC_SEARCH_WEIGHT = 0.7
-            KEYWORD_SEARCH_WEIGHT = 0.3
-
+        """Combine semantic and keyword search using Reciprocal Rank Fusion (RRF)."""
         semantic_results = self.vector_db.search(query_embedding, top_k * 2, filter_func)
         keyword_results = self._keyword_search(query, top_k * 2, filter_func)
 
-        combined: Dict[str, Tuple[Any, float]] = {}
+        # RRF constant
+        k = 60
+        rrf_scores: Dict[str, float] = {}
+        docs: Dict[str, Any] = {}
 
-        for doc, score in semantic_results:
-            combined[doc.id] = (doc, score * SEMANTIC_SEARCH_WEIGHT)
+        for rank, (doc, _) in enumerate(semantic_results):
+            docs[doc.id] = doc
+            rrf_scores[doc.id] = rrf_scores.get(doc.id, 0.0) + 1.0 / (k + rank + 1)
 
-        for doc, score in keyword_results:
-            if doc.id in combined:
-                existing_doc, existing_score = combined[doc.id]
-                combined[doc.id] = (existing_doc, existing_score + score * KEYWORD_SEARCH_WEIGHT)
-            else:
-                combined[doc.id] = (doc, score * KEYWORD_SEARCH_WEIGHT)
+        for rank, (doc, _) in enumerate(keyword_results):
+            docs[doc.id] = doc
+            rrf_scores[doc.id] = rrf_scores.get(doc.id, 0.0) + 1.0 / (k + rank + 1)
 
-        ranked = sorted(combined.values(), key=lambda x: x[1], reverse=True)
+        ranked = sorted(
+            [(docs[doc_id], score) for doc_id, score in rrf_scores.items()],
+            key=lambda x: x[1],
+            reverse=True
+        )
         return ranked[:top_k]
     
     def generate_response(
@@ -582,6 +611,7 @@ def create_rag_engine(
             SEARCH_TYPE = "hybrid"
             DEFAULT_PROMPT_TEMPLATE = """
             Answer the following question based ONLY on the provided context.
+            You must cite your sources in the text using the format [Citation X] where X is the Document number.
             
             Context:
             {context}
@@ -597,6 +627,7 @@ def create_rag_engine(
             "DEFAULT_PROMPT_TEMPLATE",
             """
             Answer the following question based ONLY on the provided context.
+            You must cite your sources in the text using the format [Citation X] where X is the Document number.
             
             Context:
             {context}
@@ -629,7 +660,9 @@ def create_rag_engine(
     if llm is None:
         try:
             from llm.model import create_llm
-            llm = create_llm()
+            import os
+            model_type = "gemini"
+            llm = create_llm(model_type=model_type)
         except (ImportError, ModuleNotFoundError) as e:
             logger.warning(f"LLM module not found, proceeding without an LLM: {e}")
     

@@ -8,7 +8,10 @@ from document.processor import DocumentProcessor
 from celery_app import celery_app
 from rag.engine import create_rag_engine
 from document.graph_builder import SimpleGraphBuilder
-from database import EntityDB, RelationshipDB
+from document.classifier import classify_document
+from database import EntityDB, RelationshipDB, InsightDB
+from file_security import FileSecurityError, validate_processing_path
+from encryption import EncryptionConfigurationError, EnvelopeEncryptor
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +38,15 @@ def process_document_background(self, document_id: str, job_id: str):
         db.commit()
         
         file_path = doc.storage_key
-        if not file_path or not os.path.exists(file_path):
-            raise FileNotFoundError(f"Stored file missing: {file_path}")
+        if not file_path:
+            raise FileSecurityError("Stored file is unavailable")
+        stored_path = validate_processing_path(file_path, os.getenv("UPLOAD_DIR", "data/uploads"))
+        processing_path = stored_path
+        with stored_path.open("rb") as stored_file:
+            encrypted = stored_file.read(len(EnvelopeEncryptor.MAGIC)) == EnvelopeEncryptor.MAGIC
+        if encrypted:
+            processing_path = EnvelopeEncryptor().decrypt_file_to_temp(stored_path)
+        file_path = str(processing_path)
 
         ext = os.path.splitext(file_path)[1].lower()
         complex_exts = {".pdf", ".jpg", ".jpeg", ".png"}
@@ -49,7 +59,12 @@ def process_document_background(self, document_id: str, job_id: str):
             db.commit()
 
         processor = DocumentProcessor()
-        metadata = {"filename": doc.filename, "document_id": document_id}
+        metadata = {
+            "filename": doc.filename,
+            "document_id": document_id,
+            "tenant_id": doc.tenant_id,
+            "user_id": doc.user_id,
+        }
         
         chunks, chunk_metadata = processor.process_file(
             file_path=file_path, 
@@ -66,7 +81,6 @@ def process_document_background(self, document_id: str, job_id: str):
         job.message = f"Chunking document (generated {len(chunks)} chunks)..."
         db.commit()
         
-        doc.chunk_count = len(chunks)
         time.sleep(1) # simulate chunking DB writing
 
         # 3. EMBEDDING
@@ -85,6 +99,7 @@ def process_document_background(self, document_id: str, job_id: str):
         job.message = "Extracting entities and relationships..."
         db.commit()
         
+        entity_names: list[str] = []
         try:
             builder = SimpleGraphBuilder()
             graph_data = builder.extract(document_id, chunks, chunk_metadata)
@@ -93,10 +108,13 @@ def process_document_background(self, document_id: str, job_id: str):
             for ent in graph_data["entities"]:
                 # Cast hash ID to string safely
                 ent["id"] = str(ent["id"])
+                ent["tenant_id"] = doc.tenant_id
                 db.merge(EntityDB(**ent))
+                entity_names.append(ent["name"])
                 
             for rel in graph_data["relationships"]:
                 rel["id"] = str(rel["id"])
+                rel["tenant_id"] = doc.tenant_id
                 db.merge(RelationshipDB(**rel))
                 
             db.commit()
@@ -104,12 +122,31 @@ def process_document_background(self, document_id: str, job_id: str):
             logger.error(f"Graph building failed: {ge}")
             db.rollback()
 
-        # 5. ANALYZING
+        # 5. ANALYZING - real rule-based classification from the extracted text
         job.stage = JobStageEnum.ANALYZING
         job.progress = 0.95
-        job.message = "Generating insights (simulated)..."
+        job.message = "Classifying document and generating insights..."
         db.commit()
-        time.sleep(1)
+
+        classification = classify_document(
+            text=text,
+            filename=doc.filename,
+            entities=entity_names,
+            extraction_had_errors=not bool(text.strip()),
+        )
+        doc.category = classification.category
+        doc.confidence = classification.confidence
+        doc.risk = classification.risk
+
+        if classification.risk_signals:
+            db.add(InsightDB(
+                document_id=document_id,
+                title=f"{classification.risk} risk language detected",
+                items=[f"Found: \u201c{signal}\u201d" for signal in classification.risk_signals],
+                icon="alert-triangle" if classification.risk == "High" else "eye",
+                tone="amber" if classification.risk != "High" else "red",
+            ))
+        db.commit()
 
         # 6. COMPLETED
         job.stage = JobStageEnum.COMPLETED
@@ -120,7 +157,9 @@ def process_document_background(self, document_id: str, job_id: str):
         
         doc.status = DocumentStatusEnum.COMPLETED
         doc.completed_at = datetime.utcnow()
-        doc.summary = text[:200] + "..." if len(text) > 200 else text
+        doc.summary = text[:280] + "..." if len(text) > 280 else (text or f"No extractable text found in {doc.filename}.")
+        if processor.last_page_count:
+            doc.page_count = processor.last_page_count
         
         db.commit()
         logger.info(f"Celery worker completed for job {job_id}")
@@ -142,4 +181,6 @@ def process_document_background(self, document_id: str, job_id: str):
         except:
             pass
     finally:
+        if "processing_path" in locals() and processing_path != stored_path:
+            processing_path.unlink(missing_ok=True)
         db.close()

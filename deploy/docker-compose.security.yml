@@ -1,0 +1,62 @@
+services:
+  api:
+    image: ${DOCUMIND_API_IMAGE:?Set DOCUMIND_API_IMAGE to an approved signed image}
+    environment:
+      ENVIRONMENT: production
+      ALLOW_IN_PROCESS_PROCESSING: "false"
+      REQUIRE_MALWARE_SCAN: "true"
+    ports:
+      - "8000:8000"
+    networks:
+      - edge
+      - application
+      - data
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  worker:
+    image: ${DOCUMIND_WORKER_IMAGE:?Set DOCUMIND_WORKER_IMAGE to an approved signed image}
+    environment:
+      ENVIRONMENT: production
+      REQUIRE_MALWARE_SCAN: "true"
+    networks:
+      - application
+      - data
+    read_only: true
+    tmpfs:
+      - /tmp:size=2g,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    cpus: 2.0
+    pids_limit: 256
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    networks:
+      - data
+    expose:
+      - "5432"
+
+  redis:
+    image: redis:7-alpine
+    networks:
+      - data
+    expose:
+      - "6379"
+
+networks:
+  edge:
+  application:
+    internal: true
+  data:
+    internal: true

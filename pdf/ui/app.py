@@ -13,6 +13,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from dotenv import load_dotenv
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 
 # Load environment variables
 load_dotenv()
@@ -22,6 +24,8 @@ from config import get_logging_config
 import logging.config
 logging.config.dictConfig(get_logging_config())
 logger = logging.getLogger(__name__)
+from security import limiter, SecurityHeadersMiddleware
+from audit import AuditMiddleware
 
 # Create FastAPI app
 app = FastAPI(
@@ -30,13 +34,26 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Allow mobile clients (Expo dev / production builds)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(AuditMiddleware)
+
+# Allow only explicitly configured mobile clients; wildcard credentials are unsafe.
+origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOW_ORIGINS",
+        "http://localhost:8081,http://localhost:19006",
+    ).split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
 )
 
 

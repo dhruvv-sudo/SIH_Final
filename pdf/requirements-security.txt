@@ -1,0 +1,5 @@
+firebase-admin>=6.5,<8
+slowapi>=0.1.9,<1
+cryptography>=42,<51
+google-cloud-kms>=3,<4
+google-cloud-secret-manager>=2,<3

@@ -1,0 +1,25 @@
+INFO:     Started server process [24860]
+INFO:     Waiting for application startup.
+2026-08-23 06:30:57,643 - main - INFO - Ensuring database schema is up to date...
+2026-08-23 06:30:57,644 - main - INFO - Initializing RAG engine...
+2026-08-23 06:31:04,914 - embedding.model - INFO - Loading SentenceTransformer model: sentence-transformers/all-MiniLM-L6-v2 on cpu
+2026-08-23 06:31:05,092 - sentence_transformers.base.model - INFO - Loading SentenceTransformer model from sentence-transformers/all-MiniLM-L6-v2.
+
+Loading weights:   0%|          | 0/103 [00:00<?, ?it/s]
+Loading weights: 100%|##########| 103/103 [00:00<00:00, 7494.90it/s]
+D:\sih\pdf\embedding\model.py:78: FutureWarning: The `get_sentence_embedding_dimension` method has been renamed to `get_embedding_dimension`.
+  self._dimension = self.model.get_sentence_embedding_dimension()
+2026-08-23 06:31:05,257 - embedding.model - INFO - Model loaded successfully. Embedding dimension: 384
+2026-08-23 06:31:05,916 - llm.model - WARNING - GEMINI_API_KEY not found in environment.
+2026-08-23 06:31:05,917 - main - INFO - RAG engine initialized successfully.
+2026-08-23 06:31:05,917 - asyncio - ERROR - Task exception was never retrieved
+future: <Task finished name='Task-3' coro=<BaseApiClient.aclose() done, defined at D:\sih\pdf\venv\Lib\site-packages\google\genai\_api_client.py:2310> exception=AttributeError("'BaseApiClient' object has no attribute '_async_httpx_client'")>
+Traceback (most recent call last):
+  File "D:\sih\pdf\venv\Lib\site-packages\google\genai\_api_client.py", line 2315, in aclose
+    await self._async_httpx_client.aclose()  # type: ignore[union-attr]
+          ^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'BaseApiClient' object has no attribute '_async_httpx_client'
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8125 (Press CTRL+C to quit)
+INFO:     127.0.0.1:52942 - "GET /api/v1/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:52943 - "POST /api/v1/reports HTTP/1.1" 200 OK
